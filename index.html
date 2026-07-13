@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+    <meta charset="UTF-8">
+    <title>Clarity AI: Модуль 3D-Візуалізації Геометрії Сцени</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+    <style>
+        body { margin: 0; overflow: hidden; background: #070a12; font-family: 'Segoe UI', sans-serif; color: white; user-select: none; }
+        #control-layer { position: absolute; top: 20px; right: 20px; width: 260px; z-index: 100; }
+        .btn-record {
+            width: 100%; padding: 12px; background: rgba(0, 240, 255, 0.15); border: 2px solid #00f0ff;
+            color: #00f0ff; font-family: monospace; font-weight: bold; border-radius: 6px; cursor: pointer; 
+            transition: all 0.2s ease; text-transform: uppercase; font-size: 11px; letter-spacing: 1px;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.4);
+        }
+        .btn-record:hover { background: rgba(0, 240, 255, 0.3); box-shadow: 0 0 15px rgba(0, 240, 255, 0.5); }
+    </style>
+</head>
+<body>
+
+    <div id="control-layer">
+        <button id="record-btn" class="btn-record" onclick="toggleRecord()">🔴 Записати Демо для Clarity AI</button>
+    </div>
+
+    <script>
+        let scene3D, sceneHUD, camera3D, cameraHUD, renderer, controls;
+        let droneMesh, targetMesh, scanLineMesh;
+        let dronePoints = [], targetPoints = [];
+        let droneLine, targetLine;
+        let droneLabelSprite, targetLabelSprite;
+        
+        let uiPanelSprite, statusBarSprite;
+        const clock = new THREE.Clock();
+        
+        let dronePos = new THREE.Vector3(-20, 12, 20);
+        let targetProgress = 0;
+        let scanCompleted = false;
+
+        let mediaRecorder;
+        let recordedChunks = [];
+        let isRecording = false;
+
+        // Імітація траєкторії сканування розвідувального БПЛА
+        const flightPath = new THREE.CatmullRomCurve3([
+            new THREE.Vector3(-20, 12, 20),
+            new THREE.Vector3(-5, 14, 10),
+            new THREE.Vector3(10, 11, -5),
+            new THREE.Vector3(25, 13, -20)
+        ]);
+
+        // Реальна координата виявленої техніки на землі (розрахована бортовим CV без GPS)
+        const detectedTargetPos = new THREE.Vector3(5, 0, -2);
+
+        function createBoldLabel(text, color) {
+            const canvas = document.createElement('canvas');
+            canvas.width = 1024; canvas.height = 256;
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = 'rgba(7, 10, 18, 0.9)'; ctx.fillRect(0, 0, 1024, 256);
+            ctx.lineWidth = 12; ctx.strokeStyle = color; ctx.strokeRect(6, 6, 1012, 244);
+            ctx.fillStyle = color; ctx.font = 'bold 50px monospace'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+            ctx.fillText(text, 512, 128);
+            const texture = new THREE.CanvasTexture(canvas);
+            const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, transparent: true, depthTest: false }));
+            sprite.scale.set(5, 1.25, 1);
+            return sprite;
+        }
+
+        function renderHUDTelemetry(status, lat, lon, height) {
+            const canvas = document.createElement('canvas');
+            canvas.width = 512; canvas.height = 360;
+            const ctx = canvas.getContext('2d');
+
+            ctx.fillStyle = 'rgba(7, 10, 18, 0.95)'; ctx.fillRect(0, 0, 512, 360);
+            ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(0, 240, 255, 0.5)'; ctx.strokeRect(2, 2, 508, 356);
+
+            ctx.fillStyle = '#00f0ff'; ctx.font = 'bold 22px Arial'; ctx.fillText('ОБЧИСЛЕННЯ КООРДИНАТ', 30, 45);
+            ctx.strokeStyle = 'rgba(255,255,255,0.1)'; ctx.beginPath(); ctx.moveTo(30, 65); ctx.lineTo(482, 65); ctx.stroke();
+
+            ctx.font = '18px monospace'; ctx.fillStyle = '#ffffff'; ctx.fillText('СТАТУС CV:', 30, 110);
+            ctx.fillStyle = status === 'LOCK' ? '#ff3333' : '#00ff66'; ctx.font = 'bold 18px monospace';
+            ctx.fillText(status, 280, 110);
+
+            ctx.fillStyle = '#ffffff'; ctx.font = '18px monospace'; ctx.fillText('ОБЧИСЛЕНА X:', 30, 160);
+            ctx.fillStyle = '#ffffff'; ctx.fillText(lat, 280, 160);
+
+            ctx.fillStyle = '#ffffff'; ctx.font = '18px monospace'; ctx.fillText('ОБЧИСЛЕНА Z:', 30, 210);
+            ctx.fillText(lon, 280, 210);
+
+            ctx.fillStyle = '#ffffff'; ctx.font = '18px monospace'; ctx.fillText('ВИСОТА БПЛА (ALT):', 30, 260);
+            ctx.fillStyle = '#00f0ff'; ctx.fillText(height, 280, 260);
+
+            const oldTexture = uiPanelSprite.material.map;
+            uiPanelSprite.material.map = new THREE.CanvasTexture(canvas);
+            uiPanelSprite.material.needsUpdate = true;
+            if (oldTexture) oldTexture.dispose();
+        }
+
+        function renderHUDStatusBar(text, isAlert = false) {
+            const canvas = document.createElement('canvas');
+            canvas.width = 1024; canvas.height = 80;
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = 'rgba(7, 10, 18, 0.95)'; ctx.fillRect(0, 0, 1024, 80);
+            ctx.fillStyle = isAlert ? '#ff3333' : '#00f0ff'; ctx.fillRect(0, 0, 15, 80);
+            ctx.fillStyle = isAlert ? '#ff3333' : '#ffffff'; ctx.font = 'bold 24px monospace';
+            ctx.textAlign = 'left'; ctx.textBaseline = 'middle'; ctx.fillText(text, 40, 40);
+
+            const oldTexture = statusBarSprite.material.map;
+            statusBarSprite.material.map = new THREE.CanvasTexture(canvas);
+            statusBarSprite.material.needsUpdate = true;
+            if (oldTexture) oldTexture.dispose();
+        }
+
+        function init() {
+            scene3D = new THREE.Scene();
+            scene3D.background = new THREE.Color(0x070a12);
+            scene3D.fog = new THREE.FogExp2(0x070a12, 0.015);
+            sceneHUD = new THREE.Scene();
+
+            camera3D = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera3D.position.set(-15, 25, 45);
+
+            cameraHUD = new THREE.OrthographicCamera(-window.innerWidth/2, window.innerWidth/2, window.innerHeight/2, -window.innerHeight/2, 1, 10);
+            cameraHUD.position.z = 5;
+
+            renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            renderer.autoClear = false;
+            document.body.appendChild(renderer.domElement);
+
+            controls = new THREE.OrbitControls(camera3D, renderer.domElement);
+            controls.enableDamping = true;
+            controls.dampingFactor = 0.05;
+
+            // Елемент ГІС/карти: тривимірна тактична сітка локації
+            scene3D.add(new THREE.GridHelper(100, 40, 0x00f0ff, 0x131a2e));
+
+            // Модель розвідувального БПЛА
+            droneMesh = new THREE.Group();
+            let wing = new THREE.Mesh(new THREE.BoxGeometry(2.5, 0.05, 0.4), new THREE.MeshStandardMaterial({ color: 0x00f0ff }));
+            let fus = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.05, 1.2, 8), new THREE.MeshStandardMaterial({ color: 0x64748b }));
+            fus.rotation.x = Math.PI / 2;
+            droneMesh.add(wing, fus);
+            scene3D.add(droneMesh);
+
+            droneLabelSprite = createBoldLabel("RECON_UAV [ONLINE]", "#00f0ff");
+            scene3D.add(droneLabelSprite);
+
+            // Об'єкт на землі, який фіксує CV-модель (наприклад, бронетехніка)
+            targetMesh = new THREE.Group();
+            let base = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.6, 2), new THREE.MeshStandardMaterial({ color: 0x991b1b }));
+            targetMesh.add(base);
+            targetMesh.position.copy(detectedTargetPos);
+            scene3D.add(targetMesh);
+
+            targetLabelSprite = createBoldLabel("CV_OBJECT: DETECTED", "#ff3333");
+            targetLabelSprite.visible = false;
+            scene3D.add(targetLabelSprite);
+
+            // Промінь оптичної осі камери (Поза камери / Епиполярний вектор)
+            let scanLineGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]);
+            scanLineMesh = new THREE.Line(scanLineGeo, new THREE.LineBasicMaterial({ color: 0xff3333, linewidth: 2 }));
+            scene3D.add(scanLineMesh);
+
+            droneLine = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: 0x00f0ff, transparent: true, opacity: 0.6 }));
+            scene3D.add(droneLine);
+
+            scene3D.add(new THREE.AmbientLight(0x1e293b, 2.0));
+            let light = new THREE.DirectionalLight(0xffffff, 1.5);
+            light.position.set(20, 40, 20);
+            scene3D.add(light);
+
+            uiPanelSprite = new THREE.Sprite(new THREE.SpriteMaterial({ transparent: true, depthTest: false }));
+            sceneHUD.add(uiPanelSprite);
+            statusBarSprite = new THREE.Sprite(new THREE.SpriteMaterial({ transparent: true, depthTest: false }));
+            sceneHUD.add(statusBarSprite);
+
+            updateHUDPositions();
+            renderHUDTelemetry("SCANNING", "---", "---", "--- м");
+            renderHUDStatusBar("🛰️ АВТОНОМНИЙ АНАЛІЗ ГЕОМЕТРІЇ СЦЕНИ: ПОШУК ОБ'ЄКТІВ", false);
+
+            clock.start();
+            animate();
+        }
+
+        function updateHUDPositions() {
+            const width = window.innerWidth; const height = window.innerHeight;
+            cameraHUD.left = -width / 2; cameraHUD.right = width / 2; cameraHUD.top = height / 2; cameraHUD.bottom = -height / 2;
+            cameraHUD.updateProjectionMatrix();
+            uiPanelSprite.scale.set(360, 250, 1);
+            uiPanelSprite.position.set(-width / 2 + 200, height / 2 - 150, 1);
+            statusBarSprite.scale.set(750, 55, 1);
+            statusBarSprite.position.set(0, -height / 2 + 50, 1);
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            let delta = clock.getDelta();
+            if (delta > 0.1) delta = 0.1;
+
+            if (!scanCompleted) {
+                targetProgress += 0.08 * delta;
+                if (targetProgress > 1) {
+                    scanCompleted = true;
+                    targetProgress = 1;
+                }
+
+                // Оновлення позиції дрона по вектору польоту
+                let currentDronePos = flightPath.getPointAt(targetProgress);
+                droneMesh.position.copy(currentDronePos);
+                droneMesh.lookAt(flightPath.getPointAt(Math.min(targetProgress + 0.01, 1)));
+                
+                dronePoints.push(currentDronePos.clone());
+                droneLine.geometry.setFromPoints(dronePoints);
+                droneLabelSprite.position.copy(currentDronePos).y += 1.8;
+
+                // Імітація динамічного розрахунку вектора камери до об'єкта
+                let positions = scanLineMesh.geometry.attributes.position.array;
+                positions[0] = currentDronePos.x; positions[1] = currentDronePos.y; positions[2] = currentDronePos.z;
+                
+                // Якщо дрон підлітає ближче, CV-модель фіксує об'єкт на землі
+                if (currentDronePos.distanceTo(detectedTargetPos) < 22) {
+                    positions[3] = detectedTargetPos.x; positions[4] = detectedTargetPos.y; positions[5] = detectedTargetPos.z;
+                    targetLabelSprite.visible = true;
+                    targetLabelSprite.position.copy(detectedTargetPos).y += 1.5;
+                    
+                    // Передача розрахованих «координат без GPS» в інтерфейсний HUD
+                    renderHUDTelemetry("LOCK", detectedTargetPos.x.toFixed(4), detectedTargetPos.z.toFixed(4), (currentDronePos.y * 10).toFixed(0) + " м");
+                    renderHUDStatusBar("🎯 CV OBJECT FIXED: ТЕХНІКУ ВИЯВЛЕНО. КООРДИНАТИ ЗБЕРЕЖЕНО В ЗВІТ", true);
+                } else {
+                    // Якщо об'єкт ще далеко — камера дивиться прямо під дрон (пошук)
+                    positions[3] = currentDronePos.x; positions[4] = 0; positions[5] = currentDronePos.z;
+                    renderHUDTelemetry("SCANNING", "SEARCHING...", "SEARCHING...", (currentDronePos.y * 10).toFixed(0) + " м");
+                }
+                scanLineMesh.geometry.attributes.position.needsUpdate = true;
+
+                // Камера інтерфейсу плавно супроводжує зону сканування
+                camera3D.position.set(currentDronePos.x - 10, currentDronePos.y + 12, currentDronePos.z + 25);
+                controls.target.copy(detectedTargetPos);
+            }
+
+            controls.update();
+            renderer.clear();
+            renderer.render(scene3D, camera3D);
+            renderer.clearDepth();
+            renderer.render(sceneHUD, cameraHUD);
+        }
+
+        function toggleRecord() {
+            const btn = document.getElementById('record-btn');
+            if (!isRecording) {
+                recordedChunks = [];
+                const stream = renderer.domElement.captureStream(60);
+                mediaRecorder = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp9' });
+                mediaRecorder.ondataavailable = function(e) { if (e.data.size > 0) recordedChunks.push(e.data); };
+                mediaRecorder.onstop = function() {
+                    const blob = new Blob(recordedChunks, { type: 'video/webm' });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url; a.download = 'ClarityAI_3D_Interface_Demo.webm'; a.click();
+                };
+                mediaRecorder.start();
+                isRecording = true;
+                btn.innerText = "⏹️ Зупинити запис та зберегти";
+                resetSimulation();
+            } else {
+                mediaRecorder.stop();
+                isRecording = false;
+                btn.innerText = "🔴 Записати Демо для Clarity AI";
+            }
+        }
+
+        function resetSimulation() {
+            targetProgress = 0;
+            scanCompleted = false;
+            dronePoints = [];
+            targetLabelSprite.visible = false;
+            renderHUDTelemetry("SCANNING", "---", "---", "--- м");
+            renderHUDStatusBar("🛰️ АВТОНОМНИЙ АНАЛІЗ ГЕОМЕТРІЇ СЦЕНИ: ПОШУК ОБ'ЄКТІВ", false);
+        }
+
+        window.onload = init;
+        window.onresize = function () {
+            camera3D.aspect = window.innerWidth / window.innerHeight;
+            camera3D.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            updateHUDPositions();
+        };
+    </script>
+</body>
+</html>
